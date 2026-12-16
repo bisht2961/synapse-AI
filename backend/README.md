@@ -16,31 +16,98 @@ roadmap.
 
 ## Test ingestion in Swagger UI
 
-Open [Swagger UI](http://localhost:8000/docs) and expand **ingestion**.
-For either operation, click **Try it out**, enter a workspace UUID such as
-`11111111-2222-4333-8444-555555555555`, choose a PDF or UTF-8 text file up to
-6 MB in the **file** field, and click **Execute**.
+Open [Swagger UI](http://localhost:8000/docs). Under **workspaces**, expand
+`GET /api/v1/workspaces/demo`, click **Try it out**, then **Execute**. Copy
+the `workspace_id` from the response. This endpoint returns a fixed demo UUID
+for local testing.
+
+Choose a PDF or UTF-8 text file up to 6 MB and enter the workspace UUID.
+For the authenticated document operations, use **Authorize** in Swagger UI
+and supply a Supabase user access token. Uploads require a workspace owner,
+admin, or editor membership.
 
 | Operation | Result |
 | --- | --- |
-| `POST /api/v1/workspaces/{workspace_id}/ingestion/preview` | Returns ordered chunks, page numbers, the SHA-256 hash, and the chunking version. Runs locally without Supabase. |
-| `POST /api/v1/workspaces/{workspace_id}/ingestion/originals` | Saves the original to Supabase and returns the storage key, SHA-256 hash, and size. |
+| POST /api/v1/workspaces/{workspace_id}/ingestion/preview | Returns chunks and page numbers locally. |
+| POST /api/v1/workspaces/{workspace_id}/ingestion/originals | Stores the original in the private bucket and returns a storage receipt. |
+| POST /api/v1/workspaces/{workspace_id}/documents | Stores the original and returns HTTP 202 with document, version, and job IDs after committing the ingestion records. |
+| GET /api/v1/workspaces/{workspace_id}/documents/{document_id}/chunks | Returns the version state, total chunk count, and a page of chunk text and page numbers. Workspace members can read this endpoint. |
 
-For uploads, configure the private Supabase bucket and `.env` as described
-below, then restart the server from `backend/` with:
+### Use a dummy token locally
 
-```powershell
-.venv\Scripts\python.exe -m uvicorn app.main:app --reload --env-file .env
-```
+Set `SYNAPSE_LOCAL_UPLOAD_USER_ID` in `backend/.env` to the UUID of a user
+with upload permission in the workspace. Use the same UUID as `workspace_members.user_id`
+in the setup below. Only set this variable for local testing.
 
-Keep the development server bound to localhost. These routes use the supplied
-workspace UUID as a namespace and have no workspace authorization.
+Start the API from `backend/` with `python -m uvicorn app.main:app --env-file .env`.
+In Swagger **Authorize**, paste `local-test-token` and retry the upload.
+Storage and database configuration are still required.
+
+## Run background ingestion
+
+1. Create the private bucket and configure the Supabase settings below.
+2. Apply the schema to PostgreSQL with pgvector installed.
+
+   ~~~powershell
+   psql $env:DATABASE_URL -v ON_ERROR_STOP=1 -f app/db/ingestion.sql
+   ~~~
+
+3. Provision a workspace and upload membership. The demo endpoint supplies the
+   example UUID. Replace the user UUID with the user's Supabase Auth ID.
+
+   ~~~sql
+   INSERT INTO workspaces (id) VALUES ('11111111-2222-4333-8444-555555555555');
+   INSERT INTO workspace_members (workspace_id, user_id, role)
+   VALUES ('11111111-2222-4333-8444-555555555555', '<supabase-user-uuid>', 'owner');
+   ~~~
+
+4. Set `DATABASE_URL` and `OPENROUTER_API_KEY` in `.env` for Supabase
+   PostgreSQL and OpenRouter. The API and indexing worker call
+   `https://openrouter.ai/api/v1/embeddings` with `openai/text-embedding-3-small`
+   and 1536 dimensions by default. Set `EMBEDDING_MODEL` to an OpenRouter model
+   slug and `EMBEDDING_DIMENSION` to its supported output size to override them.
+   The default model keeps its existing database identifier for compatibility
+   with indexed documents. Changing the model or dimensions requires reindexing.
+   Use SUPABASE_PUBLISHABLE_KEY if you want a separate key for Auth verification.
+5. Start the API from backend/.
+
+   ~~~sh
+   python -m uvicorn app.main:app --env-file .env
+   ~~~
+
+### How an upload becomes an index
+
+1. **Upload the file.** Send the PDF or UTF-8 text file as the multipart field
+   `file` to `POST /api/v1/workspaces/{workspace_id}/documents` with a Supabase
+   bearer token. The API checks the caller's upload permission and stores the
+   original in the private Supabase Storage bucket.
+2. **Save the IDs from the response.** After committing the document version
+   and its indexing job in PostgreSQL, the API returns HTTP 202 with
+   `document_id`, `version_id`, `job_id`, and `state: PENDING`. In Swagger UI,
+   look under **Response body**. Uploading the same filename to the same
+   workspace keeps the `document_id` and creates a new version and job.
+3. **Let indexing run in the background.** The API process downloads the
+   original, extracts text, and splits it into chunks while the version is
+   `PROCESSING`. During `INDEXING`, it generates embeddings in batches and
+   saves them with the chunk text and page numbers in PostgreSQL. The version
+   becomes `READY` when indexing finishes or `FAILED` if processing fails.
+4. **Check status and read chunks.** Send an authenticated request to
+   `GET /api/v1/workspaces/{workspace_id}/documents/{document_id}/chunks?version_id={version_id}`.
+   The response includes the version's `state` and `chunk_count`. Chunks appear
+   when the state is `READY`. Omit `version_id` to check the latest upload,
+   or use `limit` and `offset` to page through chunks in document order.
+
+If the API process exits mid-ingestion, upload the file again through
+`POST /documents` to start a new version. The `/ingestion/originals` endpoint
+and the default CLI command return storage receipts. The preview endpoint
+and CLI preview mode return chunks for inspection. Use `POST /documents`
+to get a document ID and start indexing.
 
 ## Store an original document
 
 1. In your Supabase project's Storage dashboard, create a private bucket named
    `synapse-documents`.
-2. Copy `.env.example` to `.env`. Set `SUPABASE_URL` to the project URL and
+2. Create `.env`. Set `SUPABASE_URL` to the project URL and
    `SUPABASE_SECRET_KEY` to a server-side secret key from the project dashboard.
 3. Run the command from `backend/` with the intended workspace UUID and a local file.
 
@@ -51,8 +118,8 @@ workspace UUID as a namespace and have no workspace authorization.
 The command accepts PDF and UTF-8 text files up to 6 MB and prints a JSON receipt
 with the storage key, SHA-256 hash, and byte count. Retrying with the same bytes,
 workspace, and file extension uses the same object key. The command is for trusted
-operators and uses the supplied UUID as a storage namespace. Workspace membership,
-database records, job scheduling, and indexing are future integration steps.
+operators and uses the supplied UUID as a storage namespace. Use the authenticated
+HTTP document endpoint to queue ingestion.
 
 [Supabase private buckets](https://supabase.com/docs/guides/storage/buckets/fundamentals)
 
@@ -70,3 +137,28 @@ use up to 250 words with a 40-word overlap within each page. PDF page numbers
 start at 1, and plain text chunks have a null page number. Image-only PDFs
 require OCR, and encrypted PDFs are unsupported. Preview runs locally with no
 Supabase credentials.
+
+## Query indexed documents
+
+In Swagger, authorize with a workspace member's Supabase token and send
+`POST /api/v1/workspaces/{workspace_id}/queries` with a body such as
+`{"question":"How do I restart the service?","limit":3}`.
+
+The endpoint uses the ingestion embedding settings to rank chunks by cosine
+similarity. It searches active, ready versions with the matching embedding
+model and dimension. The answer contains ranked excerpts with numbered
+citations. Each citation includes the filename, document and version IDs,
+chunk ordinal, page number, excerpt text, and cosine similarity score.
+An empty result returns `abstained: true`. The baseline ranks available
+excerpts without judging whether they answer the question.
+
+## Retry failed indexing
+
+Send an authenticated POST to
+`/api/v1/workspaces/{workspace_id}/documents/{document_id}/retry` with no body.
+Upload permission is required. Only the latest version in FAILED state is eligible.
+The API returns 409 for other states and 404 for a missing document or version.
+A 202 response contains the same document_id and version_id, a new job_id and
+state PENDING. The retry replaces the failed job (including its error history),
+clears partial chunks and reprocesses the stored original in the background.
+Use the chunks endpoint to check progress.

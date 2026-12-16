@@ -108,7 +108,7 @@ flowchart TD
 | Tasks | Celery, Redis |
 | Storage | MinIO locally, S3-compatible storage in deployment |
 | Parsing | PyMuPDF or pypdf; optional DOCX parser |
-| Embeddings | Sentence Transformers or hosted embedding API |
+| Embeddings | OpenRouter embeddings API |
 | Reranking | Cross-encoder model |
 | LLM | Provider SDK adapters (e.g. Groq, Gemini, OpenAI) |
 | Orchestration | Plain Python services initially; LangGraph for justified agent workflows |
@@ -457,7 +457,7 @@ The following is a **proposed setup contract**, not a verified runnable installa
 - Python 3.11 or newer (pin the supported version in `pyproject.toml`).
 - Docker with Compose v2.
 - An API key for the configured hosted LLM, or a configured local provider.
-- Sufficient RAM for the chosen local embedding/reranking models.
+- An OpenRouter API key for embedding requests.
 
 ### Environment configuration
 
@@ -476,15 +476,15 @@ JWT_SECRET=replace_with_random_secret
 LLM_PROVIDER=groq
 LLM_MODEL=replace_with_supported_model_id
 GROQ_API_KEY=
-EMBEDDING_PROVIDER=sentence_transformers
-EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
-EMBEDDING_DIMENSION=384
+OPENROUTER_API_KEY=
+EMBEDDING_MODEL=openai/text-embedding-3-small
+EMBEDDING_DIMENSION=1536
 RERANKER_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2
 MAX_UPLOAD_MB=25
 LOG_LEVEL=INFO
 ```
 
-The example embedding model uses 384-dimensional vectors. If the existing schema uses another dimension, choose the matching model or create a migration and reindex; do not mix incompatible embeddings. Compose service credentials and bucket creation must match the settings above. Containers use service DNS names instead of `localhost` for dependencies.
+The default OpenRouter embedding model uses 1536-dimensional vectors. If the existing schema uses another dimension, choose the matching model or create a migration and reindex; do not mix incompatible embeddings. Compose service credentials and bucket creation must match the settings above. Containers use service DNS names instead of `localhost` for dependencies.
 
 ### Start dependencies and API
 

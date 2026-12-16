@@ -5,7 +5,11 @@ import httpx
 
 
 class StorageError(RuntimeError):
-    """An upload could not be confirmed by object storage."""
+    """An object storage operation failed."""
+
+    def __init__(self, message: str, *, permanent: bool = False) -> None:
+        super().__init__(message)
+        self.permanent = permanent
 
 
 class SupabaseStorage:
@@ -23,6 +27,7 @@ class SupabaseStorage:
             raise ValueError("SUPABASE_STORAGE_BUCKET must contain only letters, digits, underscores, or hyphens")
         self._client = client
         self._endpoint = f"{project_url.rstrip('/')}/storage/v1/object/{bucket}"
+        self._download_endpoint = f"{project_url.rstrip('/')}/storage/v1/object/authenticated/{bucket}"
         self._secret_key = secret_key
 
     def put_original(self, key: str, content: bytes, content_type: str) -> None:
@@ -41,3 +46,26 @@ class SupabaseStorage:
             raise StorageError("Could not reach Supabase Storage") from None
         if not response.is_success:
             raise StorageError(f"Supabase Storage rejected the upload (HTTP {response.status_code})")
+
+
+    def get_original(self, key: str) -> bytes:
+        from app.ingestion.pipeline import MAX_UPLOAD_BYTES
+
+        try:
+            with self._client.stream(
+                "GET", f"{self._download_endpoint}/{quote(key, safe='/')}",
+                headers={"apikey": self._secret_key}, follow_redirects=False,
+            ) as response:
+                if not response.is_success:
+                    raise StorageError(
+                        f"Supabase Storage rejected the download (HTTP {response.status_code})",
+                        permanent=response.status_code < 500 and response.status_code not in {408, 429},
+                    )
+                content = bytearray()
+                for block in response.iter_bytes(chunk_size=65536):
+                    content.extend(block)
+                    if len(content) > MAX_UPLOAD_BYTES:
+                        raise StorageError("Stored original exceeds the upload limit", permanent=True)
+                return bytes(content)
+        except httpx.RequestError:
+            raise StorageError("Could not reach Supabase Storage") from None
