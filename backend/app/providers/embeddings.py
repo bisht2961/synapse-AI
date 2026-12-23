@@ -16,6 +16,10 @@ class PermanentEmbeddingError(EmbeddingError):
     pass
 
 
+class EmbeddingAuthenticationError(PermanentEmbeddingError):
+    pass
+
+
 def embedding_settings() -> tuple[str, int]:
     model = os.getenv("EMBEDDING_MODEL", OPENROUTER_DEFAULT_MODEL).strip()
     dimension = int(os.getenv("EMBEDDING_DIMENSION", "1536"))
@@ -30,7 +34,7 @@ def embedding_settings() -> tuple[str, int]:
 def embed(client: httpx.Client, texts: list[str], model: str, dimension: int) -> list[list[float]]:
     key = os.getenv("OPENROUTER_API_KEY", "").strip()
     if not key:
-        raise PermanentEmbeddingError("OPENROUTER_API_KEY is required for embeddings")
+        raise EmbeddingAuthenticationError("OPENROUTER_API_KEY is required for embeddings")
     model_slug = OPENROUTER_DEFAULT_MODEL if model == DEFAULT_EMBEDDING_MODEL else model
     try:
         response = client.post(
@@ -40,6 +44,8 @@ def embed(client: httpx.Client, texts: list[str], model: str, dimension: int) ->
         )
     except httpx.RequestError:
         raise EmbeddingError("Could not reach the embedding provider") from None
+    if response.status_code == 401:
+        raise EmbeddingAuthenticationError("OpenRouter rejected OPENROUTER_API_KEY (HTTP 401)")
     if response.status_code in {408, 429} or response.status_code >= 500:
         raise EmbeddingError(f"Embedding provider returned HTTP {response.status_code}")
     if not response.is_success:

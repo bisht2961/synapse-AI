@@ -144,13 +144,26 @@ In Swagger, authorize with a workspace member's Supabase token and send
 `POST /api/v1/workspaces/{workspace_id}/queries` with a body such as
 `{"question":"How do I restart the service?","limit":3}`.
 
-The endpoint uses the ingestion embedding settings to rank chunks by cosine
+Simple catalog requests such as "give me the list of the titles." or "List documents"
+return uploaded filenames once per document across all ingestion states. These requests
+skip embedding and generation, ignore the excerpt limit and return no excerpt citations.
+To ask about titles inside a file, specify the file in the question.
+
+When a question matches one document by filename stem, retrieval is scoped to that
+document. Spaces and hyphens are interchangeable and numeric download suffixes like
+(1) are ignored. If no version is ready, the answer reports the ingestion state.
+A summary uses the retrieved excerpts and may omit parts of a long document.
+
+For other questions the endpoint uses the ingestion embedding settings to rank chunks by cosine
 similarity. It searches active, ready versions with the matching embedding
-model and dimension. The answer contains ranked excerpts with numbered
-citations. Each citation includes the filename, document and version IDs,
+model and dimension. It sends the question, filenames and retrieved excerpt text to
+OpenRouter using OPENROUTER_API_KEY. Set LLM_MODEL to override the default
+openai/gpt-4o-mini. Numbers like [1] in the answer refer to IDs in the full
+list of retrieved excerpts. Each citation includes the filename, document and version IDs,
 chunk ordinal, page number, excerpt text, and cosine similarity score.
-An empty result returns `abstained: true`. The baseline ranks available
-excerpts without judging whether they answer the question.
+Empty retrieval or a model response of ABSTAIN returns `abstained: true`.
+Provider failures and missing or unknown citation IDs return HTTP 502.
+The backend checks citation IDs but does not verify factual support.
 
 ## Retry failed indexing
 

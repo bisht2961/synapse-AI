@@ -11,10 +11,14 @@ import psycopg
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from app.api.v1.ingestion import DocumentUpload, _validate_size
-from app.db.ingestion import RetryConflict, connect, enqueue, get_document_chunks, may_upload, retry_latest
+from app.db.ingestion import (
+    RetryConflict, connect, delete_document_rows, enqueue, get_document_chunks, list_document_versions, may_upload, retry_latest,
+)
+from app.retrieval.dense import is_workspace_member
 from app.ingestion.pipeline import StoredOriginal, store_original
 from app.providers.embeddings import embedding_settings
 from app.providers.supabase_storage import StorageError, SupabaseStorage
@@ -22,6 +26,8 @@ from app.workers.index_document import index_document
 
 router = APIRouter(prefix="/api/v1/workspaces/{workspace_id}", tags=["documents"])
 bearer = HTTPBearer(auto_error=False)
+logger = logging.getLogger("uvicorn.error.documents")
+TERMINAL_STATES = {"READY", "FAILED", "UNKNOWN"}
 
 
 def authenticated_user(client: httpx.Client, credentials: HTTPAuthorizationCredentials | None) -> UUID:
@@ -78,13 +84,16 @@ def upload_document(
             with connect() as conn:
                 if not may_upload(conn, workspace_id, user_id):
                     raise HTTPException(403, "Workspace upload permission is required")
-            try:
-                original = store_original(storage, workspace_id, filename, file.file)
-            except ValueError as error:
-                raise HTTPException(422, str(error)) from error
-            if not queue:
-                return original
             with connect() as conn:
+                # Keep deletion from removing an original before its version is committed.
+                conn.execute("SELECT pg_advisory_xact_lock_shared(hashtextextended(%s, 0))",
+                             (str(workspace_id),))
+                try:
+                    original = store_original(storage, workspace_id, filename, file.file)
+                except ValueError as error:
+                    raise HTTPException(422, str(error)) from error
+                if not queue:
+                    return original
                 if not may_upload(conn, workspace_id, user_id, lock=True):
                     raise HTTPException(403, "Workspace upload permission is required")
                 return enqueue(conn, original, model, dimension, publish=False)
@@ -92,6 +101,33 @@ def upload_document(
             raise HTTPException(503, "Ingestion database is unavailable") from None
         except StorageError as error:
             raise HTTPException(502, str(error)) from error
+
+
+class DocumentVersion(BaseModel):
+    document_id: UUID
+    filename: str
+    version_id: UUID
+    version: int
+    state: str
+    size_bytes: int
+    chunk_count: int | None
+
+
+@router.get("/documents", summary="List all document versions in a workspace")
+def list_documents(
+    workspace_id: UUID,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> list[DocumentVersion]:
+    """Return every ingestion state, ordered by filename and newest version first."""
+    with httpx.Client(timeout=30.0) as client:
+        user_id = authenticated_user(client, credentials)
+    try:
+        with connect() as conn:
+            if not is_workspace_member(conn, workspace_id, user_id):
+                raise HTTPException(403, "Workspace membership is required")
+            return [DocumentVersion(**row) for row in list_document_versions(conn, workspace_id)]
+    except (psycopg.Error, ValueError):
+        raise HTTPException(503, "Ingestion database is unavailable") from None
 
 
 @router.post("/documents", status_code=202, summary="Upload a document for background indexing")
@@ -114,18 +150,28 @@ async def stream_document(
     accepted = await run_in_threadpool(upload_document, workspace_id, file, credentials, queue=True)
     loop = asyncio.get_running_loop()
     updates = asyncio.Queue()
+    finished = False
 
     def report(state, indexed=None, total=None):
+        nonlocal finished
+        if finished:
+            return
+        finished = state in TERMINAL_STATES
         data = {**accepted, "state": state}
         if total is not None:
             data.update(indexed_chunks=indexed, total_chunks=total)
+        logger.log(
+            logging.WARNING if state in {"FAILED", "UNKNOWN"} else logging.INFO,
+            "Document indexing job_id=%s state=%s%s", accepted["job_id"], state,
+            f" indexed_chunks={indexed} total_chunks={total}" if total is not None else "",
+        )
         loop.call_soon_threadsafe(updates.put_nowait, data)
 
     def run():
         try:
             index_document(str(accepted["job_id"]), retry=False, progress=report)
         except Exception:
-            logging.getLogger(__name__).exception("Indexing interrupted for %s", accepted["job_id"])
+            logger.exception("Indexing interrupted for %s", accepted["job_id"])
         finally:
             # A lost lease or an unclaimed job has no confirmed terminal state.
             report("UNKNOWN")
@@ -138,10 +184,10 @@ async def stream_document(
                 yield ": keep-alive\n\n"
                 continue
             yield f"data: {json.dumps(data, default=str)}\n\n"
-            if data["state"] in {"READY", "FAILED", "UNKNOWN"}:
+            if data["state"] in TERMINAL_STATES:
                 return
 
-    updates.put_nowait(accepted)
+    report(accepted["state"])
     # Submit independently so a disconnected reader cannot cancel indexing.
     loop.run_in_executor(None, run)
     return StreamingResponse(events(), media_type="text/event-stream",
@@ -197,3 +243,34 @@ def retry_document(
         raise HTTPException(503, "Ingestion database is unavailable") from None
     background_tasks.add_task(index_document, str(accepted["job_id"]), retry=False)
     return accepted
+
+
+@router.delete("/documents/{document_id}", status_code=204, summary="Delete a document and all versions")
+def delete_document(
+    workspace_id: UUID, document_id: UUID,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> None:
+    with httpx.Client(timeout=30.0) as client:
+        user_id = authenticated_user(client, credentials)
+        try:
+            with connect() as conn:
+                if not conn.execute(
+                    """SELECT 1 FROM workspace_members WHERE workspace_id = %s AND user_id = %s
+                       AND role IN ('owner', 'admin') FOR SHARE""", (workspace_id, user_id),
+                ).fetchone():
+                    raise HTTPException(403, "Workspace owner or admin permission is required")
+                conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                             (str(workspace_id),))
+                keys = delete_document_rows(conn, workspace_id, document_id)
+                if keys is None:
+                    raise HTTPException(404, "Document not found")
+                if keys:
+                    storage = SupabaseStorage(
+                        client, os.getenv("SUPABASE_URL", ""), os.getenv("SUPABASE_SECRET_KEY", ""),
+                        os.getenv("SUPABASE_STORAGE_BUCKET", "synapse-documents"),
+                    )
+                    storage.delete_originals(keys)
+        except StorageError as error:
+            raise HTTPException(502, str(error)) from error
+        except (psycopg.Error, ValueError, httpx.InvalidURL):
+            raise HTTPException(503, "Document deletion is unavailable") from None

@@ -19,6 +19,20 @@ def connect():
     )
 
 
+def list_document_versions(conn, workspace_id: UUID) -> list[dict]:
+    return conn.execute(
+        """
+        SELECT d.id AS document_id, d.filename, v.id AS version_id,
+               v.version, v.state, v.size_bytes, v.chunk_count
+        FROM documents d
+        JOIN document_versions v ON v.document_id = d.id
+        WHERE d.workspace_id = %s
+        ORDER BY d.filename, v.version DESC
+        """,
+        (workspace_id,),
+    ).fetchall()
+
+
 def may_upload(conn, workspace_id: UUID, user_id: UUID, *, lock: bool = False) -> bool:
     query = """
         SELECT 1 FROM workspace_members
@@ -125,3 +139,22 @@ def retry_latest(conn, workspace_id: UUID, document_id: UUID) -> dict | None:
     job_id = uuid4()
     conn.execute("INSERT INTO ingestion_jobs (id, version_id) VALUES (%s, %s)", (job_id, version_id))
     return {"document_id": document_id, "version_id": version_id, "job_id": job_id, "state": "PENDING"}
+
+
+def delete_document_rows(conn, workspace_id: UUID, document_id: UUID) -> list[str] | None:
+    """Cascade through versions and jobs, returning only unreferenced original keys."""
+    if not conn.execute(
+        "SELECT id FROM documents WHERE workspace_id = %s AND id = %s FOR UPDATE",
+        (workspace_id, document_id),
+    ).fetchone():
+        return None
+    rows = conn.execute(
+        """SELECT DISTINCT v.storage_key FROM document_versions v
+           WHERE v.document_id = %s AND NOT EXISTS (
+               SELECT 1 FROM document_versions other
+               WHERE other.storage_key = v.storage_key AND other.document_id <> v.document_id
+           )""", (document_id,),
+    ).fetchall()
+    conn.execute("DELETE FROM documents WHERE workspace_id = %s AND id = %s",
+                 (workspace_id, document_id))
+    return [row["storage_key"] for row in rows]

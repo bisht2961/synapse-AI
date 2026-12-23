@@ -48,6 +48,18 @@ class SupabaseStorage:
             raise StorageError(f"Supabase Storage rejected the upload (HTTP {response.status_code})")
 
 
+    def delete_originals(self, keys: list[str]) -> None:
+        for start in range(0, len(keys), 1000):
+            try:
+                response = self._client.request(
+                    "DELETE", self._endpoint, json={"prefixes": keys[start:start + 1000]},
+                    headers={"apikey": self._secret_key}, follow_redirects=False,
+                )
+            except httpx.RequestError:
+                raise StorageError("Could not reach Supabase Storage") from None
+            if not response.is_success:
+                raise StorageError(f"Storage deletion failed (HTTP {response.status_code})")
+
     def get_original(self, key: str) -> bytes:
         from app.ingestion.pipeline import MAX_UPLOAD_BYTES
 

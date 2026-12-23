@@ -41,7 +41,7 @@ def test_document_upload_checks_membership_and_commits_before_acceptance(monkeyp
 
         @contextmanager
         def connect():
-            yield object()
+            yield Mock()
             events.append("commit")
 
         def may_upload(conn, workspace, user, *, lock=False):
@@ -77,7 +77,8 @@ def test_document_upload_checks_membership_and_commits_before_acceptance(monkeyp
 
 
 @pytest.mark.parametrize("terminal", ["READY", "FAILED", "UNKNOWN"])
-def test_stream_upload(monkeypatch, terminal):
+def test_stream_upload(monkeypatch, terminal, caplog):
+    caplog.set_level("INFO", logger=documents.logger.name)
     accepted = {"job_id": uuid4(), "document_id": uuid4(), "version_id": uuid4(), "state": "PENDING"}
     monkeypatch.setattr(documents, "upload_document", Mock(return_value=accepted))
 
@@ -97,6 +98,11 @@ def test_stream_upload(monkeypatch, terminal):
     assert [event["state"] for event in events] == ["PENDING", "PROCESSING", "INDEXING", terminal]
     assert events[2]["indexed_chunks"] == 8 and events[2]["total_chunks"] == 10
     assert all(event["job_id"] == str(accepted["job_id"]) for event in events)
+    prefix = f"Document indexing job_id={accepted['job_id']} state="
+    assert [message for message in caplog.messages if message.startswith(prefix)] == [
+        prefix + "PENDING", prefix + "PROCESSING",
+        prefix + "INDEXING indexed_chunks=8 total_chunks=10", prefix + terminal,
+    ]
 
 
 def test_stream_requires_authentication():
