@@ -21,29 +21,34 @@ class GenerationError(RuntimeError):
     pass
 
 
-def generate_answer(client: httpx.Client, question: str, excerpts: list[tuple[str, str]]) -> str | None:
-    key = os.getenv("OPENROUTER_API_KEY", "").strip()
-    model = os.getenv("LLM_MODEL", "openai/gpt-4o-mini").strip()
-    if not key or not model:
-        raise GenerationError("Missing OpenRouter configuration")
+def user_prompt(question: str, excerpts: list[tuple[str, str]]) -> str:
     context = [
         {"id": i, "filename": filename, "text": text}
         for i, (filename, text) in enumerate(excerpts, 1)
     ]
+    return json.dumps({"question": question, "excerpts": context}, ensure_ascii=False)
+
+
+def _request(question: str, excerpts: list[tuple[str, str]]) -> tuple[dict, dict]:
+    key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    model = os.getenv("LLM_MODEL", "openai/gpt-4o-mini").strip()
+    if not key or not model:
+        raise GenerationError("Missing OpenRouter configuration")
+    return {"Authorization": f"Bearer {key}"}, {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt(question, excerpts)},
+        ],
+        "temperature": 0,
+        "max_tokens": 800,
+    }
+
+
+def generate_answer(client: httpx.Client, question: str, excerpts: list[tuple[str, str]]) -> str | None:
+    headers, payload = _request(question, excerpts)
     try:
-        response = client.post(
-            CHAT_URL,
-            headers={"Authorization": f"Bearer {key}"},
-            json={
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": json.dumps({"question": question, "excerpts": context})},
-                ],
-                "temperature": 0,
-                "max_tokens": 800,
-            },
-        )
+        response = client.post(CHAT_URL, headers=headers, json=payload)
         response.raise_for_status()
         choice = response.json()["choices"][0]
         content = choice["message"]["content"]
@@ -52,11 +57,50 @@ def generate_answer(client: httpx.Client, question: str, excerpts: list[tuple[st
     except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
         raise GenerationError("Invalid or unavailable OpenRouter response") from None
 
+    return validate_answer(content, len(excerpts))
+
+
+def validate_answer(content: str, count: int) -> str | None:
     answer = content.strip()
     if answer == "ABSTAIN":
         return None
-    valid = {f"[{i}]" for i in range(1, len(excerpts) + 1)}
+    valid = {f"[{i}]" for i in range(1, count + 1)}
     references = re.findall(r"\[[^][]*\]", answer)
     if not references or not valid.issuperset(references):
         raise GenerationError("Missing or invalid citation")
     return answer
+
+
+async def stream_answer(question: str, excerpts: list[tuple[str, str]]):
+    headers, payload = _request(question, excerpts)
+    payload["stream"] = True
+    stopped = False
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            async with client.stream("POST", CHAT_URL, headers=headers, json=payload) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        if stopped:
+                            return
+                        raise ValueError
+                    event = json.loads(data)
+                    if "error" in event:
+                        raise ValueError
+                    if event["choices"] == []:
+                        continue
+                    choice = event["choices"][0]
+                    if stopped or choice.get("finish_reason") not in (None, "stop"):
+                        raise ValueError
+                    stopped = choice.get("finish_reason") == "stop"
+                    content = choice["delta"].get("content")
+                    if content is not None and not isinstance(content, str):
+                        raise ValueError
+                    if content:
+                        yield content
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
+        raise GenerationError("Invalid or unavailable OpenRouter stream") from exc
+    raise GenerationError("Incomplete OpenRouter stream")

@@ -165,6 +165,66 @@ Empty retrieval or a model response of ABSTAIN returns `abstained: true`.
 Provider failures and missing or unknown citation IDs return HTTP 502.
 The backend checks citation IDs but does not verify factual support.
 
+### Streaming answers
+
+POST the same authenticated JSON request to
+`/api/v1/workspaces/{workspace_id}/queries/stream`. Use a streaming HTTP client
+such as fetch or curl -N. Each server-sent event has a JSON data field.
+
+- `citations` supplies the retrieved excerpts in `citations` before generation.
+- `delta` supplies provisional `text` to append to the draft.
+- `done` contains the complete regular query response. Replace the draft with
+  this result. Catalog and retrieval-only responses emit just this event.
+- `error` supplies a safe `detail` message if generation or citation validation
+  fails. Discard the draft on error or disconnect without done.
+
+Authentication, embedding and search failures retain their HTTP status codes.
+Once streaming starts, errors arrive inside the HTTP 200 stream.
+
+## Advanced context construction
+
+Both regular and streaming queries use the same [context builder](app/retrieval/context.py)
+before generation. Each endpoint retrieves up to 20 authorized chunks by cosine
+similarity. FastEmbed reranks them locally with `Xenova/ms-marco-MiniLM-L-6-v2`.
+
+### Selection and citation order
+
+1. Walk the ranked candidates until `limit` chunks fit (default 3, range 1-10)
+   or the candidates run out. Skip empty chunks and exact duplicates after
+   normalizing whitespace. Matching is case-sensitive across all sources.
+2. For each candidate, merge consecutive ordinals from the same document,
+   version and page in source order. Keep the longest exact sequence of words
+   shared by the end of one chunk and the start of the next only once.
+3. Count the resulting prompt after merging. If it exceeds the budget, skip
+   the whole candidate and try the next one. If nothing fits, the endpoint
+   abstains without calling the generation model.
+4. Order merged excerpts by their highest-ranked chunk and number citations
+   from 1 in prompt order. Each citation reports the inclusive range
+   `ordinal` through `end_ordinal` and the original cosine `score` of its
+   highest-ranked chunk.
+
+For example, if chunks 5, 12 and 4 from one page rank in that order and all
+fit, `limit: 3` produces two citations. Citation 1 contains chunks 4 and 5 in
+reading order and uses chunk 5's score. Citation 2 contains chunk 12.
+
+### Token budget
+
+`INPUT_TOKEN_BUDGET` defaults to 4,096 tokens for the system prompt and
+serialized user message, including the question, filenames, citation IDs and
+excerpt text. Allow separately for chat framing and up to 800 output tokens.
+
+The backend uses `tiktoken` with GPT-4o mini's `o200k_base` encoding. Counts
+are estimates for models with other tokenizers. The vocabulary downloads on
+first use. If loading fails, the process counts UTF-8 bytes conservatively
+until restart.
+
+### Reranker setup and fallback
+
+Run `uv sync --extra dev` to install dependencies. The first query with multiple
+candidates downloads the model from Hugging Face unless already cached.
+Set `FASTEMBED_CACHE_PATH` to use a persistent cache. Each process reuses its
+loaded model. If scoring fails, the service logs a warning and uses dense order.
+
 ## Retry failed indexing
 
 Send an authenticated POST to
